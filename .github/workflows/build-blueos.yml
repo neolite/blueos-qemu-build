@@ -1,0 +1,105 @@
+name: Build BlueOS Kernel for QEMU
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      board:
+        description: Target board
+        required: true
+        default: qemu_virt64_aarch64
+        type: choice
+        options:
+          - qemu_virt64_aarch64
+          - qemu_riscv64
+          - qemu_mps2_an385
+          - rk3568
+      build_type:
+        description: Build type
+        required: true
+        default: release
+        type: choice
+        options:
+          - release
+          - debug
+      syscall_mode:
+        description: Syscall mode
+        required: true
+        default: swi
+        type: choice
+        options:
+          - swi
+          - dsc
+          - linux_abi
+
+permissions:
+  contents: read
+
+jobs:
+  build-shell:
+    name: Build BlueOS shell (${{ inputs.board || 'qemu_virt64_aarch64' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    container:
+      image: ghcr.io/vivoblueos/kernel:latest
+    env:
+      BOARD: ${{ inputs.board || 'qemu_virt64_aarch64' }}
+      BUILD_TYPE: ${{ inputs.build_type || 'release' }}
+      SYSCALL_MODE: ${{ inputs.syscall_mode || 'swi' }}
+    steps:
+      - name: Check out upstream vivoblueos/kernel
+        uses: actions/checkout@v4
+        with:
+          repository: vivoblueos/kernel
+          persist-credentials: false
+
+      - name: Add Cargo binaries to PATH
+        run: echo "${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin" >> "$GITHUB_PATH"
+
+      - name: Restore GNRT cache
+        id: cache-gnrt
+        uses: actions/cache@v4
+        with:
+          path: out/host-tools/gnrt
+          key: gnrt-bin-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('external/gnrt/**') }}
+
+      - name: Install GNRT
+        if: steps.cache-gnrt.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p out/host-tools
+          cargo install --path external/gnrt --locked --bin gnrt \
+            --target-dir out/host-tools/cargo
+          cp "$(command -v gnrt)" out/host-tools/gnrt
+
+      - name: Resolve Rust dependencies
+        run: ./out/host-tools/gnrt sync --all
+
+      - name: Build shell_runner
+        run: |
+          OUT_DIR="out/${BOARD}.${BUILD_TYPE}.${SYSCALL_MODE}"
+          gn gen "$OUT_DIR" --args="board=\"${BOARD}\" build_type=\"${BUILD_TYPE}\" syscall_mode=\"${SYSCALL_MODE}\""
+          ninja -C "$OUT_DIR" shell_runner
+
+      - name: Collect runnable artifacts
+        run: |
+          OUT_DIR="out/${BOARD}.${BUILD_TYPE}.${SYSCALL_MODE}"
+          mkdir -p dist
+          ls -la "$OUT_DIR/bin"
+          cp -v "$OUT_DIR/bin/shell_runner-qemu.sh" dist/ || true
+          cat "$OUT_DIR/bin/shell_runner-qemu.sh" || true
+          find "$OUT_DIR/bin" -maxdepth 2 -type f \( -name "*shell*" -o -name "*.elf" -o -name "*.bin" -o -name "*.img" \) -exec cp -v {} dist/ \;
+          # Copy any rootfs/block image referenced by the runner script
+          for ref in $(grep -oE '/[^ "'\'']+\.(img|ext4|bin|elf)' "$OUT_DIR/bin/shell_runner-qemu.sh" 2>/dev/null | sort -u); do
+            if [ -f "$ref" ]; then
+              cp -v "$ref" dist/
+            fi
+          done
+          ls -lh dist/
+
+      - name: Upload BlueOS QEMU artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: blueos-${{ inputs.board || 'qemu_virt64_aarch64' }}-${{ inputs.build_type || 'release' }}-${{ inputs.syscall_mode || 'swi' }}
+          path: dist/
+          if-no-files-found: error
